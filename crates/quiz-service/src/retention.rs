@@ -88,6 +88,25 @@ pub async fn sweep(state: &AppState, now_ms: i64) -> AppResult<Swept> {
             .bind(stale)
             .execute(&mut *conn)
             .await?;
+            // A game whose last write was given up on has no stored state left to be stale.
+            sqlx::query(
+                "UPDATE games SET ended_at = ?1, expires_at = ?1 + ?2
+                 WHERE ended_at IS NULL AND started_at <= ?3
+                   AND id NOT IN (SELECT game_id FROM running_games)",
+            )
+            .bind(now_ms)
+            .bind(RESULTS_TTL_MS)
+            .bind(stale)
+            .execute(&mut *conn)
+            .await?;
+            // As at an ordinary end: a game nobody joined has no result to keep.
+            sqlx::query(
+                "DELETE FROM games WHERE ended_at = ?1
+                   AND NOT EXISTS (SELECT 1 FROM players WHERE game_id = games.id)",
+            )
+            .bind(now_ms)
+            .execute(&mut *conn)
+            .await?;
             let running_games = sqlx::query("DELETE FROM running_games WHERE updated_at <= ?1")
                 .bind(stale)
                 .execute(&mut *conn)
