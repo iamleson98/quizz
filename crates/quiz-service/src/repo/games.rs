@@ -134,12 +134,23 @@ pub async fn write_batch(conn: &mut SqliteConnection, batch: &Batch) -> AppResul
         .await?;
     }
     if let Some(ended_at) = batch.ended_at {
-        sqlx::query("UPDATE games SET ended_at = ?2, expires_at = ?3 WHERE id = ?1")
-            .bind(batch.game_id)
-            .bind(ended_at)
-            .bind(ended_at + RESULTS_TTL_MS)
-            .execute(&mut *conn)
-            .await?;
+        // A lobby closed without a player has no result to keep.
+        let empty = sqlx::query(
+            "DELETE FROM games WHERE id = ?1
+             AND NOT EXISTS (SELECT 1 FROM players WHERE game_id = ?1)",
+        )
+        .bind(batch.game_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if empty == 0 {
+            sqlx::query("UPDATE games SET ended_at = ?2, expires_at = ?3 WHERE id = ?1")
+                .bind(batch.game_id)
+                .bind(ended_at)
+                .bind(ended_at + RESULTS_TTL_MS)
+                .execute(&mut *conn)
+                .await?;
+        }
     }
     Ok(())
 }

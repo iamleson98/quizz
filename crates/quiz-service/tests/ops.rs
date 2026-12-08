@@ -713,10 +713,10 @@ async fn a_game_with_stored_state_is_not_an_orphan_until_that_state_is_a_day_old
         async move {
             sqlx::query_scalar::<_, Option<i64>>("SELECT ended_at FROM games WHERE id = ?1")
                 .bind(id)
-                .fetch_one(&state.pool)
+                .fetch_optional(&state.pool)
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|ended_at| ended_at.is_none())
         }
     };
 
@@ -755,8 +755,119 @@ async fn a_game_with_stored_state_is_not_an_orphan_until_that_state_is_a_day_old
     state.clock.advance_ms(DAY + 1_000);
     let swept = retention::sweep(&state, state.now_ms()).await.unwrap();
     assert_eq!(swept.running_games, 1);
-    assert!(!open(ids[0]).await, "the game was closed in the results");
+    assert!(!open(ids[0]).await, "the game was closed");
     assert!(store.load_running().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_sweep_closes_an_old_game_whose_state_is_gone_but_not_a_new_one_or_one_with_state() {
+    let state = setup().await;
+    let router = public_router(state.clone());
+    let t = ticket(&state, Role::Teacher, "teacher1");
+    let quiz = post(&router, "/v1/quizzes", &t, quiz_body("q")).await.body;
+    let quiz_id: i64 = quiz["id"].as_str().unwrap().parse().unwrap();
+    let store = DbStore {
+        state: state.clone(),
+    };
+    let mut open = Vec::new();
+    for (room, age) in [
+        ("lost", DAY + 1_000),
+        ("stored", DAY + 1_000),
+        ("new", 1_000),
+        ("lost and empty", DAY + 1_000),
+    ] {
+        let id = quiz_service::ids::new_id();
+        store
+            .create_game(NewGame {
+                id,
+                quiz_id,
+                session_id: room.into(),
+                class_id: "c".into(),
+                host_id: "teacher1".into(),
+                started_at: state.now_ms() - age,
+                mode: 0,
+            })
+            .await
+            .unwrap();
+        open.push(id);
+    }
+    store
+        .save_running(RunningRow {
+            room: "stored".into(),
+            game_id: open[1],
+            kind: 0,
+            version: 1,
+            snapshot: b"{}".to_vec(),
+            updated_at: state.now_ms(),
+        })
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO players (game_id, user_id, name, joined_at) VALUES (?1, 'u1', 'An', 0)",
+    )
+    .bind(open[0])
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    retention::sweep(&state, state.now_ms()).await.unwrap();
+
+    let ended: Vec<(i64, Option<i64>, Option<i64>)> =
+        sqlx::query_as("SELECT id, ended_at, expires_at FROM games ORDER BY started_at")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap();
+    let by_id = |id: i64| *ended.iter().find(|g| g.0 == id).unwrap();
+    let (_, ended_at, expires_at) = by_id(open[0]);
+    near(ended_at.unwrap(), state.now_ms());
+    near(expires_at.unwrap(), state.now_ms() + RESULTS_TTL_MS);
+    assert_eq!(by_id(open[1]).1, None, "its state is stored: it runs on");
+    assert_eq!(by_id(open[2]).1, None, "a new game or lobby is not touched");
+    assert!(
+        ended.iter().all(|g| g.0 != open[3]),
+        "nobody joined it: no result is kept"
+    );
+}
+
+#[tokio::test]
+async fn a_game_ended_without_players_leaves_no_result() {
+    let state = setup().await;
+    let router = public_router(state.clone());
+    let t = ticket(&state, Role::Teacher, "teacher1");
+    let quiz = post(&router, "/v1/quizzes", &t, quiz_body("q")).await.body;
+    let quiz_id = quiz["id"].as_str().unwrap();
+    let store = DbStore {
+        state: state.clone(),
+    };
+    let played = play_game(&state, &quiz, "teacher1").await;
+    let empty = quiz_service::ids::new_id();
+    store
+        .create_game(NewGame {
+            id: empty,
+            quiz_id: quiz_id.parse().unwrap(),
+            session_id: "s".into(),
+            class_id: "c".into(),
+            host_id: "teacher1".into(),
+            started_at: state.now_ms(),
+            mode: 0,
+        })
+        .await
+        .unwrap();
+    store
+        .write(Batch {
+            game_id: empty,
+            ended_at: Some(state.now_ms()),
+            ..Batch::default()
+        })
+        .await
+        .unwrap();
+
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM games")
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, [played], "only the game with players is kept");
 }
 
 #[tokio::test]
