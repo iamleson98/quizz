@@ -446,12 +446,63 @@ async fn forgetting_a_person_deletes_their_quizzes_and_blanks_them_in_others_res
     )
     .await;
     assert_eq!(r.body, json!({ "quizzes": 1, "players": 0 }));
-    assert_eq!(get(&router, "/v1/quizzes", &leaving).await.body["total"], 0);
     assert_eq!(
         get(&router, "/v1/quizzes", &teacher).await.body["total"],
         1,
         "others keep theirs"
     );
+    assert_eq!(quiz_count(&state).await, 1, "theirs are gone");
+}
+
+#[tokio::test]
+async fn a_forgotten_person_cannot_use_a_ticket_that_has_not_expired() {
+    let state = setup().await;
+    let router = public_router(state.clone());
+    let internal = internal_router(state.clone(), telemetry::init_metrics());
+    let leaving = ticket(&state, Role::Teacher, "leaving-teacher");
+    let other = ticket(&state, Role::Teacher, "teacher1");
+    assert_eq!(
+        get(&router, "/v1/quizzes", &leaving).await.status,
+        StatusCode::OK
+    );
+
+    let r = call(
+        &internal,
+        "POST",
+        "/internal/users/leaving-teacher/forget",
+        None,
+        None,
+        &[("x-internal-key", INTERNAL_KEY)],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        post(&router, "/v1/quizzes", &leaving, quiz_body("again"))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED,
+        "the same ticket no longer works"
+    );
+    assert!(state.rooms.is_forgotten("leaving-teacher"));
+    assert_eq!(
+        get(&router, "/v1/quizzes", &other).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_quiz_being_edited_does_not_start_a_game_and_a_running_one_is_not_edited() {
+    let state = setup().await;
+    let editing = state.rooms.begin_edit(7).unwrap();
+    assert!(matches!(
+        state.rooms.try_begin("s1", "host", 7),
+        Err(quiz_service::error::AppError::Conflict(_))
+    ));
+    assert!(state.rooms.try_begin("s1", "host", 8).is_ok());
+    drop(editing);
+    assert!(state.rooms.try_begin("s2", "host2", 7).is_ok());
+    assert!(state.rooms.begin_edit(7).is_err());
+    assert!(state.rooms.begin_edit(9).is_ok());
 }
 
 #[tokio::test]

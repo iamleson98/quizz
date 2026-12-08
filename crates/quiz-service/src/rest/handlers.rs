@@ -53,13 +53,6 @@ fn limit_writes(state: &AppState, ticket: &crate::auth::Ticket) -> AppResult<()>
         .map_err(AppError::RateLimited)
 }
 
-fn not_while_running(state: &AppState, id: i64) -> AppResult<()> {
-    if state.rooms.running_quiz_ids().contains(&id) {
-        return Err(AppError::Conflict("a game is running on this quiz".into()));
-    }
-    Ok(())
-}
-
 /// List the caller's quizzes, newest first.
 #[utoipa::path(
     get, path = "/v1/quizzes", operation_id = "listQuizzes", tag = "quizzes",
@@ -194,7 +187,7 @@ pub async fn update_quiz(
     limit_writes(&state, &ticket)?;
     let id = quiz_id(&id)?;
     let input = Arc::new(new_quiz(body.title, body.description, body.questions)?);
-    not_while_running(&state, id)?;
+    let _editing = state.rooms.begin_edit(id)?;
     let (owner, now) = (ticket.sub.clone(), state.now_ms());
     tx::write_tx(&state, move |conn| {
         let (owner, input) = (owner.clone(), input.clone());
@@ -266,7 +259,7 @@ pub async fn delete_quiz(
     ticket.require_bank()?;
     limit_writes(&state, &ticket)?;
     let id = quiz_id(&id)?;
-    not_while_running(&state, id)?;
+    let _editing = state.rooms.begin_edit(id)?;
     let owner = ticket.sub.clone();
     tx::write_tx(&state, move |conn| {
         let owner = owner.clone();

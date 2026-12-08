@@ -204,11 +204,14 @@ where
     let players: Vec<PlayerRow> = sqlx::query_as(
         "SELECT p.game_id, p.user_id, p.name, p.score, p.total_ms, p.correct_count,
                 p.answered, p.best_streak
-         FROM players p JOIN games g ON g.id = p.game_id
-         WHERE g.quiz_id = ?1
+         FROM players p
+         WHERE p.game_id IN (
+             SELECT id FROM games WHERE quiz_id = ?1 AND ended_at IS NOT NULL
+             ORDER BY started_at DESC, id DESC LIMIT ?2)
          ORDER BY p.game_id, p.score DESC, p.total_ms ASC, p.joined_at ASC, p.id",
     )
     .bind(quiz_id)
+    .bind(MAX_RESULTS)
     .fetch_all(exec.clone())
     .await?;
     let mut players_by_game: HashMap<i64, Vec<PlayerResult>> = HashMap::new();
