@@ -16,9 +16,12 @@ impl FromRequestParts<AppState> for Auth {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
-        ticket_from_headers(&state.ticket_key, &parts.headers)
-            .map(Auth)
-            .ok_or_else(|| AppError::Unauthorized("missing or invalid ticket".into()))
+        let ticket = ticket_from_headers(&state.ticket_key, &parts.headers)
+            .ok_or_else(|| AppError::Unauthorized("missing or invalid ticket".into()))?;
+        if state.rooms.is_forgotten(&ticket.sub) {
+            return Err(AppError::Unauthorized("the account was deleted".into()));
+        }
+        Ok(Auth(ticket))
     }
 }
 

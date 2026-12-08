@@ -150,6 +150,8 @@ async fn forget(
     if user_id.is_empty() || user_id.len() > 64 {
         return Err(AppError::BadRequest("not a user id".into()));
     }
+    // Refuse the person's tickets first, so nothing recreates their rows while this runs.
+    state.rooms.mark_forgotten(&user_id);
     // Games running now first (a game the person hosts ends), then the rows.
     state.rooms.forget(&user_id).await;
     let forgotten = tx::write_tx(&state, move |conn| {

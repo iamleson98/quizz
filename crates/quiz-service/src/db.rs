@@ -26,7 +26,10 @@ pub fn connect_options(cfg: &Config) -> SqliteConnectOptions {
         .pragma("cache_size", format!("-{}", cfg.cache_size_kib))
         .pragma("mmap_size", cfg.mmap_size.to_string())
         .pragma("temp_store", "MEMORY")
-        .pragma("wal_autocheckpoint", "1000");
+        .pragma("wal_autocheckpoint", "1000")
+        // Without a limit the WAL file keeps its peak size forever; this truncates it to 64 MiB
+        // after a checkpoint.
+        .pragma("journal_size_limit", "67108864");
 
     // `unix-excl` uses more efficient locking for single-process deployments
     // (recommended by the begin-concurrent docs). `unix` keeps the file

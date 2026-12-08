@@ -165,6 +165,9 @@ async fn hello(state: &AppState, socket: &mut WebSocket) -> Result<Ticket, (u8, 
         return Err((4, "expected hello"));
     };
     let ticket = Ticket::verify(&state.ticket_key, &token).map_err(|_| (1, "bad ticket"))?;
+    if state.rooms.is_forgotten(&ticket.sub) {
+        return Err((1, "bad ticket"));
+    }
     match ticket.role {
         Role::Host | Role::Player => {
             // the lesson is over: its sockets were closed a grace after `rc`

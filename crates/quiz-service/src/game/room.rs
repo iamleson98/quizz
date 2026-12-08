@@ -439,6 +439,9 @@ impl Room {
     }
 }
 
+/// How far past its time a timer may be kept waiting by queued commands.
+const TIMER_SLACK: Duration = Duration::from_millis(250);
+
 async fn sleep_until_opt(t: Option<Instant>) {
     match t {
         Some(t) => tokio::time::sleep_until(t).await,
@@ -484,7 +487,14 @@ impl Room {
     async fn run(mut self, mut rx: mpsc::Receiver<Cmd>) {
         loop {
             let wake = self.next_wake();
+            // Biased: a command already queued (an answer sent before the deadline) is judged
+            // before a timer that is due at the same moment, instead of the timer winning a
+            // coin flip and closing the question under it. A queue that never empties must
+            // not hold the clock back for ever, so a timer overdue by `TIMER_SLACK` goes first.
+            let overdue = wake.is_some_and(|at| Instant::now() >= at + TIMER_SLACK);
             tokio::select! {
+                biased;
+                _ = std::future::ready(()), if overdue => self.on_timer().await,
                 cmd = rx.recv() => {
                     let Some(cmd) = cmd else { break };
                     if self.command(cmd).await {
@@ -1060,6 +1070,9 @@ fn join(g: &mut Game, user: &str, name: &str, wall: i64) -> AppResult<usize> {
         Phase::Podium => g.questions.len(),
     };
     if let Some(&pid) = g.by_user.get(user) {
+        if !g.players[pid].active && g.active_count >= MAX_PLAYERS_PER_GAME {
+            return Err(AppError::Conflict("the game is full".into()));
+        }
         let p = &mut g.players[pid];
         p.live += 1;
         p.gone_at = None;
@@ -1688,4 +1701,60 @@ fn reveal_tail(p: &Player) -> Tail {
 /// A shared open prefix as a complete frame.
 fn close_shared(head: &Utf8Bytes) -> Utf8Bytes {
     frames::close(head.to_string())
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    fn empty_game() -> Game {
+        let now = Instant::now();
+        Game {
+            id: new_id(),
+            title: String::new(),
+            host: "host".into(),
+            questions: Arc::new(Vec::new()),
+            phase: Phase::Lobby,
+            qi: 0,
+            q_started: now,
+            q_deadline: now,
+            reveal_at: now,
+            players: Vec::new(),
+            by_user: HashMap::new(),
+            active_count: 0,
+            answered: 0,
+            choices: Vec::new(),
+            new_names: Vec::new(),
+            standings: Vec::new(),
+            pending: Vec::new(),
+            rc_at: now,
+            idle_at: now,
+            reveal: None,
+            stored: false,
+            podium: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_returning_player_cannot_push_a_full_game_past_the_cap() {
+        let mut g = empty_game();
+        for i in 0..MAX_PLAYERS_PER_GAME {
+            join(&mut g, &format!("u{i}"), "n", 0).unwrap();
+        }
+        // One leaves and a newcomer takes the free place.
+        let left = g.by_user["u0"];
+        g.players[left].active = false;
+        g.active_count -= 1;
+        join(&mut g, "newcomer", "n", 0).unwrap();
+        assert_eq!(g.active_count, MAX_PLAYERS_PER_GAME);
+        // The one who left cannot come back into a place that is gone ...
+        assert!(matches!(
+            join(&mut g, "u0", "n", 0),
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(g.active_count, MAX_PLAYERS_PER_GAME);
+        assert!(!g.players[left].active);
+        // ... while a player who is still active is unaffected.
+        assert!(join(&mut g, "u1", "n", 0).is_ok());
+    }
 }

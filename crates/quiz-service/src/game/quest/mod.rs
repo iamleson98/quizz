@@ -206,6 +206,9 @@ impl Quest {
         if let Some(&pid) = self.by_user.get(user) {
             let p = &mut self.players[pid];
             if !p.active {
+                if self.active_count >= MAX_PLAYERS_PER_GAME {
+                    return Err(AppError::Conflict("the game is full".into()));
+                }
                 p.active = true;
                 self.active_count += 1;
                 self.roster_new.push((p.name.clone(), p.character));

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// Sockets one person may hold at once: a fifth evicts the oldest.
@@ -50,6 +50,12 @@ struct Registry {
     rooms: HashMap<String, RoomHandle>,
     /// Sessions with a running game: host and quiz.
     running: HashMap<String, (String, i64)>,
+    /// Quizzes a bank write (edit or delete) is in the middle of, with how many: a game of
+    /// such a quiz does not start.
+    editing: HashMap<i64, u32>,
+    /// People whose account was deleted, and when: a ticket issued before that stays valid
+    /// for a while, and must not bring them back.
+    forgotten: HashMap<String, Instant>,
     /// A person's sockets, oldest first: `(socket, how to tell it to go)`.
     conns: HashMap<String, VecDeque<(u64, Arc<Notify>)>>,
     /// Sockets that have not said hello yet, by client address.
@@ -71,6 +77,27 @@ struct Inner {
 /// All rooms. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct Rooms(Arc<Inner>);
+
+/// How long a deleted account is remembered: longer than a ticket lives (10 minutes).
+const FORGOTTEN_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// Marks a quiz as being edited until dropped (see [`Rooms::begin_edit`]).
+pub struct EditGuard {
+    rooms: Rooms,
+    quiz_id: i64,
+}
+
+impl Drop for EditGuard {
+    fn drop(&mut self) {
+        let mut reg = self.rooms.0.reg.lock().expect("rooms lock");
+        if let Some(n) = reg.editing.get_mut(&self.quiz_id) {
+            *n -= 1;
+            if *n == 0 {
+                reg.editing.remove(&self.quiz_id);
+            }
+        }
+    }
+}
 
 /// Counts one socket against its person's limit until dropped.
 pub struct ConnGuard {
@@ -256,10 +283,28 @@ impl Rooms {
         if reg.running.values().any(|(h, _)| h == host) {
             return Err(AppError::Conflict("you already have a running game".into()));
         }
+        if reg.editing.contains_key(&quiz_id) {
+            return Err(AppError::Conflict("the quiz is being edited".into()));
+        }
         reg.running
             .insert(sid.to_string(), (host.to_string(), quiz_id));
         metrics::gauge!("quiz_games_running").increment(1.0);
         Ok(())
+    }
+
+    /// A bank write on `quiz_id` is about to begin: refused while a game of the quiz runs, and
+    /// no game of it starts until the guard is dropped. Checking and marking happen under one
+    /// lock, so a game cannot slip in between.
+    pub fn begin_edit(&self, quiz_id: i64) -> AppResult<EditGuard> {
+        let mut reg = self.0.reg.lock().expect("rooms lock");
+        if reg.running.values().any(|(_, q)| *q == quiz_id) {
+            return Err(AppError::Conflict("a game is running on this quiz".into()));
+        }
+        *reg.editing.entry(quiz_id).or_insert(0) += 1;
+        Ok(EditGuard {
+            rooms: self.clone(),
+            quiz_id,
+        })
     }
 
     /// Put a game that was running when the service stopped back in a room of
@@ -282,6 +327,29 @@ impl Rooms {
     pub fn quiz_of(&self, sid: &str) -> Option<i64> {
         let reg = self.0.reg.lock().expect("rooms lock");
         reg.running.get(sid).map(|(_, quiz_id)| *quiz_id)
+    }
+
+    /// An account was deleted: its tickets are refused from now on. Called before the person
+    /// is cleared from the rooms, so nothing can rejoin in between.
+    pub fn mark_forgotten(&self, user: &str) {
+        let mut reg = self.0.reg.lock().expect("rooms lock");
+        let now = Instant::now();
+        reg.forgotten
+            .retain(|_, at| now.duration_since(*at) < FORGOTTEN_FOR);
+        reg.forgotten.insert(user.to_string(), now);
+    }
+
+    /// Whether the account was deleted within the life of a ticket.
+    pub fn is_forgotten(&self, user: &str) -> bool {
+        let mut reg = self.0.reg.lock().expect("rooms lock");
+        // Every request asks this, and the set is nearly always empty.
+        if reg.forgotten.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        reg.forgotten
+            .retain(|_, at| now.duration_since(*at) < FORGOTTEN_FOR);
+        reg.forgotten.contains_key(user)
     }
 
     /// The game of `sid` is over.
